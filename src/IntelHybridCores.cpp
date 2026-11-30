@@ -631,6 +631,16 @@ static void dtLabel(thread_call_param_t, thread_call_param_t) {
 	hcLog("labels: %u CPUs marked in IODeviceTree:/cpus (+%u unused ACPI processors moved last)", marked, extra - 64);
 }
 
+// Activity Monitor's "Performance"/"Efficiency" labels come from the cluster-type properties above, not
+// from the sysctl performance-level nodes, so this runs whether or not hw.perflevel1 exists in the kernel.
+static void labelInstall() {
+	if (checkKernelArgument("-hcperfoff")) return;
+	if (auto tc = thread_call_allocate(dtLabel, nullptr)) {
+		uint64_t dl; clock_interval_to_deadline(10, kSecondScale, &dl);
+		thread_call_enter_delayed(tc, dl);
+	}
+}
+
 static sysctl_oid *oidFind(sysctl_oid_list *l, const char *name) {
 	if (!l) return nullptr;
 	for (sysctl_oid *o = SLIST_FIRST(l); o; o = SLIST_NEXT(o, oid_link)) if (o->oid_name && !strcmp(o->oid_name, name)) return o;
@@ -663,7 +673,14 @@ static void perfInstall(KernelPatcher &patcher) {
 	if (!hw || (hw->oid_kind & CTLTYPE) != CTLTYPE_NODE) { hcLog("perflevel: hw node not found"); return; }
 	auto hwl = static_cast<sysctl_oid_list *>(hw->oid_arg1);
 	sysctl_oid *np = oidFind(hwl, "nperflevels"), *pl[2] {oidFind(hwl, "perflevel0"), oidFind(hwl, "perflevel1")};
-	if (!np || np->oid_arg2 != kHwNPerf || !np->oid_handler || !pl[0] || !pl[1]) { hcLog("perflevel: nodes differ"); return; }
+	if (!np || np->oid_arg2 != kHwNPerf || !np->oid_handler || !pl[0] || !pl[1]) {
+		// hw.perflevel1 only exists on kernels that registered a second performance level at boot; the
+		// Intel kernels here register one ("Standard"). The topology totals and the Activity Monitor
+		// labels do not need that node, so they are installed regardless (see labelInstall).
+		hcLog("perflevel: nodes differ (nperflevels %s, perflevel0 %s, perflevel1 %s), sysctl level patch skipped",
+		      np ? "ok" : "missing", pl[0] ? "ok" : "missing", pl[1] ? "ok" : "missing");
+		return;
+	}
 	gHwGeneric = np->oid_handler;
 	sysctl_oid *todo[40]; int nt = 0;
 	for (int lv = 0; lv < 2; lv++)
@@ -695,7 +712,6 @@ static void perfInstall(KernelPatcher &patcher) {
 	for (int i = 0; i < ntp; i++) gTopoOid[i]->oid_handler = topoHandler;
 	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
 	sysctl_register_oid(&sysctl__debug_hc_perf);
-	if (auto tc = thread_call_allocate(dtLabel, nullptr)) { uint64_t dl; clock_interval_to_deadline(10, kSecondScale, &dl); thread_call_enter_delayed(tc, dl); }
 	hcLog("topology: %d totals -> %u cores / %u threads", ntp, gTyPhys[0] + gTyPhys[1], gTyLog[0] + gTyLog[1]);
 	hcLog("perflevel: %d nodes; P %u log/%u phys L1d %u L2 %u x%u, E %u log/%u phys L1d %u L2 %u x%u", nt,
 	      gTyLog[0], gTyPhys[0], gTyCache[0][1], gTyCache[0][2], gTyL2Share[0], gTyLog[1], gTyPhys[1], gTyCache[1][1], gTyCache[1][2], gTyL2Share[1]);
@@ -793,6 +809,7 @@ static void hcInstall(KernelPatcher &patcher) {
 	hcLog("CPUs: P 0x%llx E 0x%llx", gPMask, gEMask);
 	schedInstall(patcher, fn);
 	perfInstall(patcher);
+	labelInstall();
 	// power auto-mode: boot-arg hcpower=bat,ac (e.g. hcpower=4,2) enables auto-switching by power source
 	char pw[16] {};
 	if (PE_parse_boot_argn("hcpower", pw, sizeof(pw))) {
