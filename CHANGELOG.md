@@ -3,6 +3,21 @@
 All notable changes to IntelHybridCores. Kernel offsets come from xnu-12377; each hook is installed only if the kernel
 instructions match byte for byte.
 
+## [0.4.2] - 2026-12-08
+
+Reference binary for macOS 26.7.3 (25G342).
+
+### Fixed
+- The Activity Monitor P/E core labels are installed even when the kernel has no `hw.perflevel1` (some Intel kernels
+  register a single "Standard" level): the labels come from the cluster-type properties in `IODeviceTree:/cpus`, so
+  they no longer depend on the sysctl level patch. That patch still declines there, and its log line now names the
+  missing node. From the lamjiidii1 fork.
+
+### Added
+- `tools/check-layout.py`: checks every instruction signature and kernel struct offset the kext depends on against a
+  kernel binary (default `/System/Library/Kernels/kernel`), without installing anything. Run it before updating macOS.
+  25G342: all match. From the lamjiidii1 fork.
+
 ## [0.4.1] - 2026-12-04
 
 Reference binary for macOS 26.7.3 (25G342).
