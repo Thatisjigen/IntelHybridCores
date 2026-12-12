@@ -42,8 +42,14 @@
 //  hcpl1=bat,ac (e.g. hcpl1=55,157 or hcpl1=0,msr): package PL1 in MCHBAR by power source, also on non-hybrid Intel
 //  CPUs; off by default. sysctl debug.hc_pl1 (root), debug.hc_pl1_info. See "package PL1" below.
 //
-//  Every kernel offset below comes from xnu-12377 and was checked on macOS 26.7.2 (25G332) and 26.7.3 (25G342). Each hook is installed only
-//  if the instructions that use those offsets are found byte for byte; otherwise that part stays off (see debug.hc_log).
+//  hcboost=N (mode 4, off by default; sysctl debug.hc_boost): starvation guard. If strict mode refuses or moves background
+//  threads more than N times in a 100 ms window, it stops being strict until the window ends (a background thread holding
+//  a lock that foreground waits on gets a P-core). debug.hc_stat "boost" counts the relaxed decisions.
+//
+//  Kernel offsets come from xnu-12377 (macOS 26.7.2 25G332 and 26.7.3 25G342). When those instructions are found byte for
+//  byte the table is used; otherwise (a newer macOS) the offsets are read from the same instructions with the struct
+//  displacement as a wildcard, and every value must be unique and in a plausible range. If that fails too, that part stays
+//  off (state 7). -hcresolve forces the signature path, -hcnoresolve the table only. debug.hc_selftest reports the result.
 //  Requires E-cores to be SMT primaries: with CpuTopologyRebuild's default mode (E-cores reported as SMT siblings of the
 //  P-cores) the scheduler part disables itself.
 #include <Headers/plugin_start.hpp>
@@ -68,12 +74,15 @@ static void hcLog(const char *fmt, ...) {
 	strlcat(gLog, line, sizeof(gLog)); strlcat(gLog, "\n", sizeof(gLog));
 }
 
-// ---- kernel layout (xnu-12377, macOS 26.7.2), verified by instruction bytes at install time
-static constexpr uint32_t kPrefOff = 0x8a0, kMigOff = 0x8a8;            // pset: preferred / migration bitmask
-static constexpr uint32_t kSchedPriOff = 0x434, kThBoundProc = 0x4b0;   // thread: sched_pri, bound_processor
-static constexpr uint32_t kProcState = 0x00, kProcPset = 0x28, kProcCurPri = 0x30, kCpuIdOff = 0x48, kProcMustIdle = 0x71;
-static constexpr uint32_t kProcBoundRq = 0x268, kProcPrimary = 0x618;   // processor: bound run queue, processor_primary
-static constexpr uint32_t kPsetMainRq = 0x110, kRqHighq = 0x00, kRqCount = 0x18, kRqQueues = 0x20;   // run_queue
+// ---- kernel layout (xnu-12377, macOS 26.7.2/26.7.3). The scheduler and strict-mode entries are replaced at install by
+// resolveChooseOffsets()/resolveDualqOffsets() when the table's instruction bytes are not found (newer macOS).
+static uint32_t kPrefOff = 0x8a0, kMigOff = 0x8a8;            // pset: preferred / migration bitmask
+static uint32_t kSchedPriOff = 0x434, kThBoundProc = 0x4b0;   // thread: sched_pri, bound_processor
+static constexpr uint32_t kProcState = 0x00, kProcCurPri = 0x30, kCpuIdOff = 0x48, kRqHighq = 0x00;   // table only
+static uint32_t kProcPset = 0x28, kProcMustIdle = 0x71;
+static uint32_t kProcBoundRq = 0x268, kProcPrimary = 0x618;   // processor: bound run queue, processor_primary
+static uint32_t kPsetMainRq = 0x110, kRqCount = 0x18, kRqQueues = 0x20;   // run_queue
+static bool gOffResolved = false, gStrictResolved = false;   // offsets came from signatures, not the table
 static constexpr int kQosPolicy = 0x35;     // TASK_POLICY_QOS (policy_internal.h)
 static constexpr int kRtPri = 97;           // BASEPRI_RTQUEUES
 static constexpr int kStrictMaxPri = 20;    // background/maintenance base priority is 4; above 20 = promoted
@@ -84,9 +93,9 @@ static void **gProcArray = nullptr;
 static int (*gCpuNumber)() = nullptr;
 static volatile int gMode = 2;
 static uint64_t gPMask = 0, gEMask = 0;
-static uint32_t gState = 0;     // 1 ok, 2 symbols, 3 kernel layout differs, 4 not hybrid / CPU types, 5 route, 6 E not primary
+static uint32_t gState = 0;     // 1 ok, 2 symbols, 3 kernel layout differs, 4 not hybrid / CPU types, 5 route, 6 E not primary, 7 offsets unresolved
 static bool gStrictOk = false;
-static uint64_t gSt[9] {};      // bg E/P, fg P/E, utility E/P, refused (mode 4), moved (mode 4; modes 2/3 to an idle E), swapped (mode 4)
+static uint64_t gSt[10] {};     // bg E/P, fg P/E, utility E/P, refused (mode 4), moved (mode 4; modes 2/3 to an idle E), swapped (mode 4), boost relaxed
 static uint64_t gSmtSt[3] {};   // fg: P-prim, P-sec (free sibling), P-sec (contended)
 static uint64_t gPPrimMask = 0, gPSecMask = 0;
 static uint8_t gSib[64] {};      // HT sibling (same CPUID core id) of each P-secondary
@@ -156,6 +165,29 @@ static void *bestECpu() {   // idle E-core first, else the one running the lowes
 	return best;
 }
 
+// ---- starvation guard (mode 4, opt-in hcboost=N): a background thread holding a lock a foreground thread waits for
+// can be kept off the P-cores while the foreground thread spins. Strict refusals/moves are counted in a 100 ms window;
+// above N, strict mode relaxes until the window ends (mode-3 behaviour), then resumes. Only choose_thread refusals and
+// avoid moves count: choose_processor runs for every decision and would saturate the window.
+extern "C" void absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+static volatile uint32_t gBoostThresh = 0;
+static volatile uint64_t gBoostEnd = 0;    // ns, end of the current window
+static volatile uint32_t gBoostHits = 0;   // strict actions inside the window
+static inline uint64_t hcNowNs() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+static inline bool boostRelaxed(uint64_t now) { return gBoostThresh && now < gBoostEnd && gBoostHits > gBoostThresh; }
+static inline void boostCount(uint64_t now) {
+	if (now >= gBoostEnd) { gBoostEnd = now + 100000000ULL; gBoostHits = 0; }
+	__sync_fetch_and_add(&gBoostHits, 1);
+}
+// true: strict action may go ahead (and was counted); false: the guard relaxed this one
+static inline bool boostAllow() {
+	if (!gBoostThresh) return true;
+	const uint64_t now = hcNowNs();
+	if (boostRelaxed(now)) { __sync_fetch_and_add(&gSt[9], 1); return false; }
+	boostCount(now);
+	return true;
+}
+
 // ---- hooks
 static void *chHook(void *pset, void *processor, void *thread, void *options) {   // choose_processor_smt
 	const int mode = gMode;
@@ -191,7 +223,7 @@ static void *chHook(void *pset, void *processor, void *thread, void *options) { 
 	}
 	void *r = FunctionCast(chHook, gChOrg)(pset, processor, thread, options);
 	*pref = 0; *mig = 0;
-	if (r && mode >= 4 && gStrictOk && cls == 1 && qos != 3 && isPCpu(r) && strictBg(thread))
+	if (r && mode >= 4 && gStrictOk && cls == 1 && qos != 3 && isPCpu(r) && strictBg(thread) && !(gBoostThresh && boostRelaxed(hcNowNs())))
 		if (void *e = bestECpu()) { r = e; gSt[8]++; }
 	if (r) {
 		const uint32_t id = fld<uint32_t>(r, kCpuIdOff);
@@ -214,7 +246,7 @@ static void *ctHook(void *processor, int priority, void *prev, int reason) {
 		const int hq = fld<int>(rq, kRqHighq);
 		if (fld<int>(rq, kRqCount) > 0 && hq >= priority && hq >= 0 && hq < 128) {
 			void *head = fld<void *>(rq, kRqQueues + (uint32_t)hq * 8);   // runq_links is the first field of a thread
-			if (head && strictBg(head)) {
+			if (head && strictBg(head) && boostAllow()) {
 				*reinterpret_cast<volatile bool *>((uint8_t *)processor + kProcMustIdle) = true;   // or thread_select spins
 				gSt[6]++;
 				return nullptr;
@@ -226,7 +258,7 @@ static void *ctHook(void *processor, int priority, void *prev, int reason) {
 static bool avHook(void *processor, void *thread, int reason) {   // sched_dualq_thread_avoid_processor
 	if (FunctionCast(avHook, gAvOrg)(processor, thread, reason)) return true;
 	if (gMode < 2 || !isPCpu(processor) || fld<void *>(thread, kThBoundProc) == processor || !strictBg(thread)) return false;
-	if (gMode >= 4) { gSt[7]++; return true; }
+	if (gMode >= 4) { if (!boostAllow()) return false; gSt[7]++; return true; }
 	for (uint64_t m = gEMask; m; m &= m - 1) {   // modes 2/3: only when an E-core is idle
 		void *e = gProcArray[__builtin_ctzll(m)];
 		if (e && fld<int>(e, kProcState) == 4) { gSt[7]++; return true; }
@@ -345,7 +377,7 @@ static int statSysctl SYSCTL_HANDLER_ARGS {
 		for (size_t i = 0; i < n && in[i] >= '0' && in[i] <= '9' && secs < 3600; i++) secs = secs * 10 + (uint32_t)(in[i] - '0');
 		if (secs > 3600) secs = 3600;
 		gOccEnd = 0;
-		for (int i = 0; i < 9; i++) gSt[i] = 0;
+		for (int i = 0; i < 10; i++) gSt[i] = 0;
 		for (int i = 0; i < 3; i++) gSmtSt[i] = 0;
 		for (int i = 0; i < 5; i++) gOcc[i] = 0;
 		if (secs && gOccTc && gState == 1) {
@@ -356,9 +388,9 @@ static int statSysctl SYSCTL_HANDLER_ARGS {
 		return 0;
 	}
 	char s[512];
-	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx | bg E/P %llu/%llu | fg P/E %llu/%llu | utility E/P %llu/%llu | moved %llu | strict refused %llu swapped %llu | smt prim %llu sec-free %llu sec-cont %llu",
+	int len = snprintf(s, sizeof(s), "state %u%s%s%s mode %d%s P 0x%llx E 0x%llx off %s | bg E/P %llu/%llu | fg P/E %llu/%llu | utility E/P %llu/%llu | moved %llu | strict refused %llu swapped %llu boost %llu | smt prim %llu sec-free %llu sec-cont %llu",
 	         gState, gStrictOk ? " strict-ok" : "", gSmtAware ? (gSmtOn ? " smt" : " smt-off") : "", gTput ? " tput" : "",
-	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[7], gSt[6], gSt[8], gSmtSt[0], gSmtSt[1], gSmtSt[2]);
+	         gMode, gPowerAuto ? " auto" : "", gPMask, gEMask, gOffResolved || gStrictResolved ? "sig" : "tab", gSt[0], gSt[1], gSt[2], gSt[3], gSt[4], gSt[5], gSt[7], gSt[6], gSt[8], gSt[9], gSmtSt[0], gSmtSt[1], gSmtSt[2]);
 	if (const uint64_t ns = gOcc[0]; ns && len > 0 && (size_t)len < sizeof(s)) {
 		auto avg = [ns](uint64_t v) { return v * 100 / ns; };   // hundredths of a core
 		const uint64_t p = avg(gOcc[1]), h = avg(gOcc[2]), e = avg(gOcc[3]), w = gOcc[4] * 100 / ns;
@@ -376,6 +408,27 @@ static int perfSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, hc_perf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, perfSysctl, "I", "");
 static int logSysctl SYSCTL_HANDLER_ARGS { return sysctl_handle_string(oidp, gLog, 0, req); }
+static int boostSysctl SYSCTL_HANDLER_ARGS {
+	int v = (int)gBoostThresh; const int e = sysctl_handle_int(oidp, &v, 0, req);
+	if (!e && req->newptr) {
+		if (v < 0 || v > 4096) return EINVAL;
+		gBoostThresh = (uint32_t)v; gBoostHits = 0; gBoostEnd = 0;
+		hcLog("strict guard: %d actions per 100 ms%s", v, v ? "" : " (off)");
+	}
+	return e;
+}
+SYSCTL_PROC(_debug, OID_AUTO, hc_boost, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, boostSysctl, "I", "");
+static int selftestSysctl SYSCTL_HANDLER_ARGS {   // consistency of what was installed, without touching the scheduler
+	char s[320];
+	int ok = gState == 1 && gPMask && gEMask && !(gPMask & gEMask) && kMigOff == kPrefOff + 8 && kSchedPriOff && kProcPrimary;
+	for (uint64_t m = gPSecMask; m && ok; m &= m - 1) if (!((gPPrimMask >> gSib[__builtin_ctzll(m)]) & 1)) ok = 0;
+	if (gPPrimMask & gPSecMask) ok = 0;
+	snprintf(s, sizeof(s), "%s state %u choose %s pref 0x%x mig 0x%x pri 0x%x prim 0x%x | strict %s%s pset 0x%x mainrq 0x%x boundrq 0x%x rq 0x%x/0x%x mustidle 0x%x boundproc 0x%x",
+	         ok ? "ok" : "FAIL", gState, gOffResolved ? "sig" : "tab", kPrefOff, kMigOff, kSchedPriOff, kProcPrimary,
+	         gStrictOk ? "on " : "off ", gStrictResolved ? "sig" : "tab", kProcPset, kPsetMainRq, kProcBoundRq, kRqCount, kRqQueues, kProcMustIdle, kThBoundProc);
+	return sysctl_handle_string(oidp, s, 0, req);
+}
+SYSCTL_PROC(_debug, OID_AUTO, hc_selftest, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, selftestSysctl, "A", "");
 SYSCTL_PROC(_debug, OID_AUTO, hc_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, nullptr, 0, logSysctl, "A", "");
 static int smtSysctl SYSCTL_HANDLER_ARGS {
 	int v = gSmtOn; const int e = sysctl_handle_int(oidp, &v, 0, req);
@@ -600,6 +653,69 @@ static bool hasBytes(mach_vm_address_t fn, size_t len, const uint8_t *pat, size_
 	return false;
 }
 
+// ---- offsets from instruction bytes (after the adjirade fork): the struct displacement is a wildcard that is read, not
+// compared, so the signature still works when only the layout moves. Every field must come out with ONE value in a
+// plausible range across all its matches; anything ambiguous leaves the part off.
+static bool matchAt(const uint8_t *p, const uint8_t *pat, uint64_t wild, size_t n) {
+	for (size_t i = 0; i < n; i++) if (!((wild >> i) & 1) && p[i] != pat[i]) return false;
+	return true;
+}
+static uint32_t readDisp(const uint8_t *p, size_t len) { uint32_t v = 0; for (size_t i = 0; i < len; i++) v |= (uint32_t)p[i] << (8 * i); return v; }
+// the single value of a displacement over every match in [from, to); 0 if none, ambiguous or out of range
+static uint32_t sigValue(const uint8_t *base, size_t from, size_t to, const uint8_t *pat, uint64_t wild, size_t n,
+                         size_t at, size_t len, uint32_t lo, uint32_t hi, uint32_t align, bool firstOnly = false) {
+	uint32_t v = 0;
+	for (size_t i = from; i + n <= to; i++) {
+		if (!matchAt(base + i, pat, wild, n)) continue;
+		const uint32_t d = readDisp(base + i + at, len);
+		if (d < lo || d > hi || (d & (align - 1))) continue;
+		if (v && d != v) return 0;
+		v = d;
+		if (firstOnly) break;
+	}
+	return v;
+}
+// choose_processor_smt: movq disp32(%r13),%rdx (pset.preferred) / movq disp32(%r13),%rcx (pset.migration = preferred + 8)
+// / cmpw $0x61,disp32(%r12) (thread.sched_pri) / movq disp32(%rsi),%r14 (processor.processor_primary)
+static bool resolveChooseOffsets(mach_vm_address_t fn) {
+	static const uint8_t sPref[] {0x49, 0x8b, 0x95, 0, 0, 0, 0}, sMig[] {0x49, 0x8b, 0x8d, 0, 0, 0, 0};
+	static const uint8_t sPri[] {0x66, 0x41, 0x83, 0xbc, 0x24, 0, 0, 0, 0, 0x61}, sPrim[] {0x4c, 0x8b, 0xb6, 0, 0, 0, 0};
+	constexpr uint64_t w3 = 0xfULL << 3, w5 = 0xfULL << 5;
+	const auto *p = reinterpret_cast<const uint8_t *>(fn);
+	const uint32_t pref = sigValue(p, 0, 0x400, sPref, w3, 7, 3, 4, 0x400, 0x1000, 8);
+	const uint32_t mig = sigValue(p, 0, 0x400, sMig, w3, 7, 3, 4, 0x400, 0x1000, 8);
+	const uint32_t pri = sigValue(p, 0, 0x400, sPri, w5, 10, 5, 4, 0x200, 0x800, 2);
+	const uint32_t prim = sigValue(p, 0, 0x40, sPrim, w3, 7, 3, 4, 0x400, 0x800, 8);
+	if (!pref || mig != pref + 8 || !pri || !prim || pri == prim) return false;
+	kPrefOff = pref; kMigOff = mig; kSchedPriOff = pri; kProcPrimary = prim;
+	return gOffResolved = true;
+}
+// dualq choose_thread: movq disp8(%rdi),%r8 / lea disp32(%r8),%rdi / movl disp32(%rcx),%edx -> processor.pset,
+// pset.main_rq, processor.bound_rq; then cmpl $0,disp8(%rdi) run_queue.count, movq disp8(%rdi,%rax,8) run_queue.queues,
+// movb $1,disp8(%rcx) processor.must_idle; thread_avoid_processor: movq disp32(%rsi),%r14 thread.bound_processor.
+// processor.current_pri stays table-only (movl 0x30(%rsi),%eax is too generic to pin).
+static bool resolveDualqOffsets(mach_vm_address_t ct, mach_vm_address_t av, mach_vm_address_t fn) {
+	static const uint8_t c1[] {0x4c, 0x8b, 0x47, 0, 0x49, 0x8d, 0xb8, 0, 0, 0, 0, 0x8b, 0x91, 0, 0, 0, 0};
+	constexpr uint64_t c1w = (1ULL << 3) | (0xfULL << 7) | (0xfULL << 13);
+	static const uint8_t c2[] {0x83, 0x7f, 0, 0x00}, c3[] {0x48, 0x8b, 0x44, 0xc7, 0}, c4[] {0xc6, 0x41, 0, 0x01};
+	static const uint8_t a1[] {0x4c, 0x8b, 0xb6, 0, 0, 0, 0}, p1[] {0x8b, 0x46, 0x30};
+	const auto *c = reinterpret_cast<const uint8_t *>(ct);
+	size_t at = 0x200;
+	for (size_t i = 0; i + sizeof(c1) <= 0x200; i++) if (matchAt(c + i, c1, c1w, sizeof(c1))) { at = i; break; }
+	if (at == 0x200) return false;
+	const uint32_t pset = c[at + 3], mainRq = readDisp(c + at + 7, 4), boundRq = readDisp(c + at + 13, 4);
+	if (!pset || (pset & 7) || pset > 0x80 || (mainRq & 7) || mainRq < 0x40 || mainRq > 0x400 || (boundRq & 7) || boundRq <= mainRq || boundRq > 0x800) return false;
+	// the first in-range match after c1 (the table's layout puts them +83, +96 and +292 bytes on)
+	const uint32_t count = sigValue(c, at, at + 0x300, c2, 1ULL << 2, 4, 2, 1, 0x08, 0x80, 4, true);
+	const uint32_t queues = sigValue(c, at, at + 0x300, c3, 1ULL << 4, 5, 4, 1, count + 8, 0x100, 8, true);
+	const uint32_t mustIdle = sigValue(c, at, at + 0x300, c4, 1ULL << 2, 4, 2, 1, pset + 8, 0xff, 1, true);
+	const uint32_t boundProc = sigValue(reinterpret_cast<const uint8_t *>(av), 0, 0x20, a1, 0xfULL << 3, 7, 3, 4, 0x100, 0x800, 8);
+	if (!count || !queues || !mustIdle || !boundProc || !hasBytes(fn, 0x400, p1, sizeof(p1))) return false;
+	kProcPset = pset; kPsetMainRq = mainRq; kProcBoundRq = boundRq; kRqCount = count; kRqQueues = queues;
+	kProcMustIdle = mustIdle; kThBoundProc = boundProc;
+	return gStrictResolved = true;
+}
+
 // ---- Activity Monitor labels (10 s after start: the ACPI processor nubs do not exist yet when the patcher loads)
 static void dtLabel(thread_call_param_t, thread_call_param_t) {
 	auto cpus = IORegistryEntry::fromPath("/cpus", gIODTPlane);
@@ -723,9 +839,15 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	static const uint8_t pMig[] {0x49, 0x8b, 0x8d, 0xa8, 0x08, 0x00, 0x00};                       // movq 0x8a8(%r13),%rcx
 	static const uint8_t pPri[] {0x66, 0x41, 0x83, 0xbc, 0x24, 0x34, 0x04, 0x00, 0x00, 0x61};     // cmpw $0x61,0x434(%r12)
 	static const uint8_t pPrim[] {0x4c, 0x8b, 0xb6, 0x18, 0x06, 0x00, 0x00};                      // movq 0x618(%rsi),%r14
-	if (!hasBytes(fn, 0x400, pPref, sizeof(pPref)) || !hasBytes(fn, 0x400, pMig, sizeof(pMig)) ||
-	    !hasBytes(fn, 0x400, pPri, sizeof(pPri)) || !hasBytes(fn, 0x40, pPrim, sizeof(pPrim))) {
-		gState = 3; hcLog("scheduler: choose_processor_smt differs from xnu-12377 / 26.7.2, not hooked"); return;
+	const bool table = hasBytes(fn, 0x400, pPref, sizeof(pPref)) && hasBytes(fn, 0x400, pMig, sizeof(pMig)) &&
+	                   hasBytes(fn, 0x400, pPri, sizeof(pPri)) && hasBytes(fn, 0x40, pPrim, sizeof(pPrim));
+	const bool noRes = checkKernelArgument("-hcnoresolve"), forceRes = checkKernelArgument("-hcresolve") && !noRes;
+	if ((!table || forceRes) && !noRes) {
+		if (!resolveChooseOffsets(fn)) { gState = 7; hcLog("offsets: choose_processor_smt signatures unresolved or ambiguous, not hooked"); return; }
+		hcLog("offsets: from signatures, pref 0x%x mig 0x%x pri 0x%x prim 0x%x%s", kPrefOff, kMigOff, kSchedPriOff, kProcPrimary,
+		      kPrefOff == 0x8a0 && kSchedPriOff == 0x434 && kProcPrimary == 0x618 ? " (= table)" : "");
+	} else if (!table) {
+		gState = 3; hcLog("scheduler: choose_processor_smt differs from the 25G332/25G342 table (-hcnoresolve), not hooked"); return;
 	}
 	// the masks only act on SMT primaries: E-cores reported as SMT siblings (CpuTopologyRebuild default) defeat them
 	for (uint64_t m = gEMask; m; m &= m - 1) {
@@ -760,8 +882,12 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 		static const uint8_t c4[] {0xc6, 0x41, 0x71, 0x01};             // movb $1,0x71(%rcx)      processor.must_idle
 		static const uint8_t a1[] {0x4c, 0x8b, 0xb6, 0xb0, 0x04, 0x00, 0x00};   // movq 0x4b0(%rsi),%r14  thread.bound_processor
 		static const uint8_t p1[] {0x8b, 0x46, 0x30};                   // movl 0x30(%rsi),%eax    processor.current_pri
-		if (ct && av && hasBytes(ct, 0x20, c1, sizeof(c1)) && hasBytes(ct, 0x140, c2, sizeof(c2)) && hasBytes(ct, 0x140, c3, sizeof(c3)) &&
-		    hasBytes(ct, 0x140, c4, sizeof(c4)) && hasBytes(av, 0x20, a1, sizeof(a1)) && hasBytes(fn, 0x400, p1, sizeof(p1))) {
+		const bool sTable = ct && av && hasBytes(ct, 0x20, c1, sizeof(c1)) && hasBytes(ct, 0x140, c2, sizeof(c2)) && hasBytes(ct, 0x140, c3, sizeof(c3)) &&
+		                    hasBytes(ct, 0x140, c4, sizeof(c4)) && hasBytes(av, 0x20, a1, sizeof(a1)) && hasBytes(fn, 0x400, p1, sizeof(p1));
+		const bool sRes = ct && av && (!sTable || forceRes) && !noRes && resolveDualqOffsets(ct, av, fn);
+		if (sRes) hcLog("offsets: strict from signatures, pset 0x%x mainrq 0x%x boundrq 0x%x rq 0x%x/0x%x mustidle 0x%x boundproc 0x%x",
+		                kProcPset, kPsetMainRq, kProcBoundRq, kRqCount, kRqQueues, kProcMustIdle, kThBoundProc);
+		if (sTable || sRes) {
 			gCtOrg = patcher.routeFunction(ct, reinterpret_cast<mach_vm_address_t>(ctHook), true);
 			if (patcher.getError() == KernelPatcher::Error::NoError) {
 				gAvOrg = patcher.routeFunction(av, reinterpret_cast<mach_vm_address_t>(avHook), true);
@@ -775,6 +901,9 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 	if (PE_parse_boot_argn("hcmode", &m, sizeof(m))) gMode = m < 0 ? 0 : m > 4 ? 4 : m;
 	if (gMode == 4 && !gStrictOk) gMode = 3;
 	if (checkKernelArgument("-hctput")) gTput = 1;
+	int boost = 0;
+	if (PE_parse_boot_argn("hcboost", &boost, sizeof(boost)) && boost > 0) gBoostThresh = (uint32_t)(boost > 4096 ? 4096 : boost);
+	if (gBoostThresh) hcLog("strict guard: relaxes after %u actions per 100 ms", gBoostThresh);
 	gOccTc = thread_call_allocate(occTick, nullptr);
 	gState = 1;
 	if (gSmtAware) { sysctl_register_oid(&sysctl__debug_hc_smt); sysctl_register_oid(&sysctl__debug_hc_tput); }
@@ -783,6 +912,7 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 
 static void hcInstall(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_hc_mode); sysctl_register_oid(&sysctl__debug_hc_stat); sysctl_register_oid(&sysctl__debug_hc_log);
+	sysctl_register_oid(&sysctl__debug_hc_selftest); sysctl_register_oid(&sysctl__debug_hc_boost);
 	pl1Install();   // independent of the hybrid part: also on non-hybrid Intel CPUs
 	if (auto dict = IOService::serviceMatching("IOPMPowerSource")) {   // battery/AC source for hcpower and hcpl1
 		gPwrNotifier = IOService::addMatchingNotification(gIOPublishNotification, dict, pwrSourcePublished, nullptr);

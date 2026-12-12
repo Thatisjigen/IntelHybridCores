@@ -3,6 +3,24 @@
 All notable changes to IntelHybridCores. Kernel offsets come from xnu-12377; each hook is installed only if the kernel
 instructions match byte for byte.
 
+## [0.5.0] - 2026-12-12
+
+### Added
+- Kernel offsets from instruction signatures. When the 25G332/25G342 bytes are not found (a newer macOS), the scheduler
+  offsets (`choose_processor_smt`) and the strict-mode offsets (`dualq choose_thread`, `thread_avoid_processor`) are
+  read from the same instructions with the struct displacement as a wildcard. Every field must give one value in a
+  plausible range across all its matches, otherwise that part stays off (`state 7`). `-hcresolve` / `-hcnoresolve`
+  force one path. Checked offline against 25G342 (same values as the table) and against a copy with every
+  displacement moved by 0x10 (followed); an ambiguous copy is refused. After the adjirade fork, with the uniqueness
+  check added.
+- `sysctl debug.hc_selftest`: `ok`/`FAIL`, table or signature per group, and every offset in use.
+- Mode 4 starvation guard (`hcboost=N`, `sysctl debug.hc_boost`; off by default): above N strict refusals/moves in a
+  100 ms window, strict mode relaxes until the window ends. `hc_stat` shows the relaxed decisions as `boost` and the
+  offset source as `off tab|sig`. From the adjirade fork.
+
+### Changed
+- README rewritten short; the full reference moved to `docs/DETAILS.md` (`docs/DETALHES.pt-BR.md`).
+
 ## [0.4.2] - 2026-12-08
 
 Reference binary for macOS 26.7.3 (25G342).
