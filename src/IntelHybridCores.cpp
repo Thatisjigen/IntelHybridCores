@@ -91,7 +91,7 @@ static mach_vm_address_t gChOrg = 0, gCtOrg = 0, gAvOrg = 0;
 static int (*gQos)(void *thread, int flavor) = nullptr;
 static void **gProcArray = nullptr;
 static int (*gCpuNumber)() = nullptr;
-static volatile int gMode = 2;
+static volatile int gMode = 0;   // hooks pass through (mode 0) until schedInstall() publishes the boot mode
 static uint64_t gPMask = 0, gEMask = 0;
 static uint32_t gState = 0;     // 1 ok, 2 symbols, 3 kernel layout differs, 4 not hybrid / CPU types, 5 route, 6 E not primary, 7 offsets unresolved
 static bool gStrictOk = false;
@@ -868,8 +868,12 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 		gSmtAware = gPPrimMask != 0 && gPSecMask != 0;
 		hcLog("SMT: P-prim 0x%llx P-sec 0x%llx%s", gPPrimMask, gPSecMask, gSmtAware ? "" : " (no HT pairs, off)");
 	}
-	gChOrg = patcher.routeFunction(fn, reinterpret_cast<mach_vm_address_t>(chHook), true);
-	if (patcher.getError() != KernelPatcher::Error::NoError) { gChOrg = 0; gState = 5; patcher.clearError(); hcLog("scheduler: route failed"); return; }
+	// routeMultiple, not routeFunction: Lilu writes the trampoline (gChOrg/gCtOrg/gAvOrg) before the jump goes live.
+	// With routeFunction the jump was live on every CPU before the return value reached the global, and a hook entered
+	// in that window called 0 (intermittent early-boot panic, #5). symbol = nullptr + from = address skips the lookup.
+	KernelPatcher::RouteRequest chReq(nullptr, chHook, gChOrg);
+	chReq.from = fn;
+	if (!patcher.routeMultiple(KernelPatcher::KernelID, &chReq, 1)) { gChOrg = 0; gState = 5; patcher.clearError(); hcLog("scheduler: route failed"); return; }
 	// strict mode: choose_thread (+0x30) and thread_avoid_processor (+0xf0) of the dualq table; choose_processor (+0x58)
 	// pointing at choose_processor_smt confirms the table layout. Both are static and called directly (devirtualized),
 	// so the function bodies are routed.
@@ -888,23 +892,26 @@ static void schedInstall(KernelPatcher &patcher, mach_vm_address_t fn) {
 		if (sRes) hcLog("offsets: strict from signatures, pset 0x%x mainrq 0x%x boundrq 0x%x rq 0x%x/0x%x mustidle 0x%x boundproc 0x%x",
 		                kProcPset, kPsetMainRq, kProcBoundRq, kRqCount, kRqQueues, kProcMustIdle, kThBoundProc);
 		if (sTable || sRes) {
-			gCtOrg = patcher.routeFunction(ct, reinterpret_cast<mach_vm_address_t>(ctHook), true);
-			if (patcher.getError() == KernelPatcher::Error::NoError) {
-				gAvOrg = patcher.routeFunction(av, reinterpret_cast<mach_vm_address_t>(avHook), true);
-				if (patcher.getError() == KernelPatcher::Error::NoError) gStrictOk = true;
-			}
+			KernelPatcher::RouteRequest sReqs[] {
+				KernelPatcher::RouteRequest(nullptr, ctHook, gCtOrg),
+				KernelPatcher::RouteRequest(nullptr, avHook, gAvOrg),
+			};
+			sReqs[0].from = ct;
+			sReqs[1].from = av;
+			if (patcher.routeMultiple(KernelPatcher::KernelID, sReqs, 2)) gStrictOk = true;
 			patcher.clearError();
 		}
 	} else patcher.clearError();
 	if (!gStrictOk) hcLog("scheduler: strict mode unavailable (table/signature/route)");
 	int m = 2;
-	if (PE_parse_boot_argn("hcmode", &m, sizeof(m))) gMode = m < 0 ? 0 : m > 4 ? 4 : m;
-	if (gMode == 4 && !gStrictOk) gMode = 3;
+	if (PE_parse_boot_argn("hcmode", &m, sizeof(m))) m = m < 0 ? 0 : m > 4 ? 4 : m;
+	if (m == 4 && !gStrictOk) m = 3;
 	if (checkKernelArgument("-hctput")) gTput = 1;
 	int boost = 0;
 	if (PE_parse_boot_argn("hcboost", &boost, sizeof(boost)) && boost > 0) gBoostThresh = (uint32_t)(boost > 4096 ? 4096 : boost);
 	if (gBoostThresh) hcLog("strict guard: relaxes after %u actions per 100 ms", gBoostThresh);
 	gOccTc = thread_call_allocate(occTick, nullptr);
+	gMode = m;   // published last: every hook and global above is in place
 	gState = 1;
 	if (gSmtAware) { sysctl_register_oid(&sysctl__debug_hc_smt); sysctl_register_oid(&sysctl__debug_hc_tput); }
 	hcLog("scheduler: hooked, mode %d%s%s", gMode, gStrictOk ? ", strict available" : "", gSmtAware ? ", SMT aware" : "");

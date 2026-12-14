@@ -3,6 +3,16 @@
 All notable changes to IntelHybridCores. Kernel offsets come from xnu-12377; each hook is installed only if the kernel
 instructions match byte for byte.
 
+## [Unreleased]
+
+### Fixed
+- Intermittent early-boot panic/reboot (#5, thanks @JasonBournehu for the analysis): the three scheduler hooks were
+  installed with the deprecated `routeFunction()`, which makes the jump live on every CPU before the trampoline reaches
+  `gChOrg`/`gCtOrg`/`gAvOrg`. A CPU entering a hook in that window called address 0. They now use `routeMultiple()`
+  (symbol `nullptr`, `from` preset), where Lilu writes the trampoline before patching the entry point.
+- The scheduler mode starts at 0 (hooks pass through) and the boot mode is published only after every hook and the
+  occupancy timer are in place.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added
