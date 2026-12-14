@@ -3,7 +3,7 @@
 All notable changes to IntelHybridCores. Kernel offsets come from xnu-12377; each hook is installed only if the kernel
 instructions match byte for byte.
 
-## [Unreleased]
+## [0.5.1] - 2026-12-13
 
 ### Fixed
 - Intermittent early-boot panic/reboot (#5, thanks @JasonBournehu for the analysis): the three scheduler hooks were
